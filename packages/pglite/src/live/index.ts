@@ -699,6 +699,17 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
 
   return {
     namespaceObj,
+    snapshot: () => new Set(tableNotifyTriggersAdded),
+    restore: (state: unknown) => {
+      tableNotifyTriggersAdded.clear()
+      if (state instanceof Set) {
+        for (const key of state) {
+          if (typeof key === 'string') {
+            tableNotifyTriggersAdded.add(key)
+          }
+        }
+      }
+    },
   }
 }
 

@@ -5,6 +5,7 @@ import {
   loadExtensionBundle,
   loadExtensions,
 } from './extensionUtils.js'
+import { SnapshotError } from './errors.js'
 import { type Filesystem, loadFs, parseDataDir } from './fs/index.js'
 import { MemoryFS } from './fs/memoryfs.js'
 import { DumpTarCompressionOptions, loadTar } from './fs/tarUtils.js'
@@ -17,9 +18,11 @@ import type {
   PGliteInterface,
   PGliteInterfaceExtensions,
   PGliteOptions,
+  PGliteSnapshot,
   Transaction,
 } from './interface.js'
 import PostgresModFactory, { type PostgresMod } from './postgresMod.js'
+import { MemfsSnapshotEngine } from './snapshot.js'
 
 // Importing the source as the built version is not ESM compatible
 import { Parser as ProtocolParser, serialize } from '@electric-sql/pg-protocol'
@@ -105,6 +108,12 @@ export class PGlite
 
   #extensions: Extensions
   #extensionsClose: Array<() => Promise<void>> = []
+  #extensionsSnapshot: Array<{
+    snapshot: () => unknown
+    restore: (state: unknown) => void
+  }> = []
+  #snapshotEngine?: MemfsSnapshotEngine
+  #preloadedExtensionLibs = new Set<string>()
 
   #protocolParser = new ProtocolParser()
 
@@ -535,6 +544,12 @@ export class PGlite
         if (extRet.close) {
           this.#extensionsClose.push(extRet.close)
         }
+        if (extRet.snapshot && extRet.restore) {
+          this.#extensionsSnapshot.push({
+            snapshot: extRet.snapshot,
+            restore: extRet.restore,
+          })
+        }
         extSharedPreloadLibraries.push(...(extRet.sharedPreloadLibraries ?? []))
       }
     }
@@ -631,7 +646,9 @@ export class PGlite
       }
     }
     // Start compiling dynamic extensions present in FS.
-    await loadExtensions(this.mod, (...args) => this.#log(...args))
+    this.#preloadedExtensionLibs = await loadExtensions(this.mod, (...args) =>
+      this.#log(...args),
+    )
 
     this.#handlePostgresqlConf(extSharedPreloadLibraries, options)
 
@@ -887,6 +904,7 @@ export class PGlite
       }
     } finally {
       // clear mod to release memory
+      this.#snapshotEngine = undefined
       this.mod = undefined
     }
   }
@@ -1362,6 +1380,144 @@ export class PGlite
   async clone(): Promise<PGliteInterface> {
     const dump = await this.dumpDataDir('none')
     return PGlite.create({ loadDataDir: dump, extensions: this.#extensions })
+  }
+
+  /**
+   * Capture an in-memory snapshot of the database (WebAssembly linear memory,
+   * PGDATA in Emscripten MEMFS, open file descriptors, and JS listener and
+   * extension state).
+   *
+   * Only supported on in-memory (`MemoryFS` / `memory://`) instances.
+   * Use {@link restore} to reset this instance back to the captured state in
+   * place without allocating a new WebAssembly instance or untarring PGDATA.
+   *
+   * @throws {SnapshotError} If the instance does not use `MemoryFS` or has an
+   * active SQL transaction.
+   */
+  async snapshot(): Promise<PGliteSnapshot> {
+    await this._checkReady()
+    return this.#transactionMutex.runExclusive(() =>
+      this.#queryMutex.runExclusive(async () => {
+        await this._checkReady()
+        if (!(this.fs instanceof MemoryFS)) {
+          throw new SnapshotError(
+            'UNSUPPORTED_FS',
+            'In-memory snapshots are only supported on MemoryFS (memory://) instances. Use dumpDataDir() / loadDataDir for persistent filesystems.',
+          )
+        }
+        if (this.isInTransaction()) {
+          throw new SnapshotError(
+            'ACTIVE_TRANSACTION',
+            'Cannot capture a snapshot while a transaction is active. Commit or roll back the transaction first.',
+          )
+        }
+        if (!this.#snapshotEngine) {
+          this.#snapshotEngine = new MemfsSnapshotEngine(
+            this,
+            this.mod!,
+            PGDATA,
+            this.#preloadedExtensionLibs,
+            `${PG_ROOT}/lib`,
+          )
+          this.#snapshotEngine.installDylibSpy()
+          // Eagerly load Postgres's lazy built-in shared libraries (plpgsql,
+          // dict_snowball) once before the first snapshot so their Emscripten
+          // LDSO static data segments live permanently inside the snapshotted
+          // WASM linear memory. Both statements are read-only and work for
+          // non-superuser roles without mutating tables, catalogs, or sequences.
+          await this.execProtocolStream(
+            serialize.query(
+              `DO $$ BEGIN END $$; SELECT to_tsvector('english', 'a');`,
+            ),
+            { syncToFs: false, throwOnError: false },
+          )
+          await this.execProtocolStream(serialize.sync(), {
+            syncToFs: false,
+            throwOnError: false,
+          })
+        }
+        const notifyListeners = new Map<
+          string,
+          Set<(payload: string) => void>
+        >()
+        for (const [channel, cbs] of this.#notifyListeners) {
+          notifyListeners.set(channel, new Set(cbs))
+        }
+        return this.#snapshotEngine.capture({
+          notifyListeners,
+          globalNotifyListeners: new Set(this.#globalNotifyListeners),
+          parsers: { ...this.parsers },
+          serializers: { ...this.serializers },
+          extensionStates: this.#extensionsSnapshot.map((ext) =>
+            ext.snapshot(),
+          ),
+        })
+      }),
+    )
+  }
+
+  /**
+   * Restore this in-memory PGlite instance back to a previously captured
+   * {@link PGliteSnapshot}.
+   *
+   * Restores WebAssembly linear memory, modified PGDATA files in Emscripten
+   * MEMFS, open file descriptors, and JS listener/extension state in place.
+   * Only supported on `MemoryFS` (`memory://`) instances.
+   *
+   * @throws {SnapshotError} If the instance does not use `MemoryFS`, the
+   * snapshot belongs to another instance, or the snapshot has been disposed.
+   */
+  async restore(snapshot: PGliteSnapshot): Promise<void> {
+    await this._checkReady()
+    await this.#transactionMutex.runExclusive(() =>
+      this.#queryMutex.runExclusive(async () => {
+        await this._checkReady()
+        if (!(this.fs instanceof MemoryFS)) {
+          throw new SnapshotError(
+            'UNSUPPORTED_FS',
+            'In-memory snapshots are only supported on MemoryFS (memory://) instances. Use dumpDataDir() / loadDataDir for persistent filesystems.',
+          )
+        }
+        if (!this.#snapshotEngine) {
+          throw new SnapshotError(
+            'INSTANCE_MISMATCH',
+            'Snapshot does not belong to this PGlite instance.',
+          )
+        }
+
+        const jsState = this.#snapshotEngine.restore(snapshot)
+
+        // Reset transient JS protocol and query buffers.
+        this.#protocolParser = new ProtocolParser()
+        this.#currentQuery = new CurrentQuery()
+        this.#onData = undefined
+        this.#outputData = []
+        this.#readOffset = 0
+        this.#writeOffset = 0
+        this.#queryReadBuffer = undefined
+        this.#queryWriteChunks = undefined
+        this.externalCommandStreamFd = null
+
+        // Restore LISTEN / NOTIFY callback registrations so JS matches Postgres.
+        this.#notifyListeners.clear()
+        for (const [channel, cbs] of jsState.notifyListeners) {
+          this.#notifyListeners.set(channel, new Set(cbs))
+        }
+        this.#globalNotifyListeners.clear()
+        for (const cb of jsState.globalNotifyListeners) {
+          this.#globalNotifyListeners.add(cb)
+        }
+
+        // Restore custom/refreshed type parsers and serializers.
+        this.parsers = { ...jsState.parsers }
+        this.serializers = { ...jsState.serializers }
+
+        // Restore JS-side extension state (e.g. live query trigger cache).
+        for (let i = 0; i < this.#extensionsSnapshot.length; i++) {
+          this.#extensionsSnapshot[i].restore(jsState.extensionStates[i])
+        }
+      }),
+    )
   }
 
   _runExclusiveListen<T>(fn: () => Promise<T>): Promise<T> {

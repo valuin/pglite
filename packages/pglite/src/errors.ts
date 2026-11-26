@@ -16,6 +16,25 @@ export class TransactionAbortedError extends DatabaseError {
   }
 }
 
+export type SnapshotErrorCode =
+  | 'UNSUPPORTED_FS'
+  | 'ACTIVE_TRANSACTION'
+  | 'INSTANCE_MISMATCH'
+  | 'SNAPSHOT_DISPOSED'
+  | 'DYLIB_LOADED_AFTER_SNAPSHOT'
+  | 'INVALID_STATE'
+
+/** Thrown when an in-memory snapshot or restore operation cannot be performed. */
+export class SnapshotError extends Error {
+  readonly code: SnapshotErrorCode
+
+  constructor(code: SnapshotErrorCode, message: string) {
+    super(message)
+    this.name = 'SnapshotError'
+    this.code = code
+  }
+}
+
 export function makePGliteError(data: {
   e: DatabaseError
   query: string

@@ -1,6 +1,10 @@
 export * from './pglite.js'
 export * from './interface.js'
-export { TransactionAbortedError } from './errors.js'
+export {
+  TransactionAbortedError,
+  SnapshotError,
+  type SnapshotErrorCode,
+} from './errors.js'
 export * as types from './types.js'
 export * as parse from './parse.js'
 export * as messages from '@electric-sql/pg-protocol/messages'

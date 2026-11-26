@@ -48,6 +48,22 @@ export interface ExtensionSetupResult<TNamespace = any> {
   sharedPreloadLibraries?: string[]
   init?: () => Promise<void>
   close?: () => Promise<void>
+  snapshot?: () => unknown
+  restore?: (state: unknown) => void
+}
+
+export interface PGliteSnapshot {
+  /** Size in bytes of the captured WebAssembly linear memory. */
+  readonly heapByteLength: number
+  /** Number of regular files captured under PGDATA. */
+  readonly fileCount: number
+  /** Total size in bytes of regular files captured under PGDATA. */
+  readonly dataDirByteLength: number
+  /** Whether this snapshot has been disposed. */
+  readonly disposed: boolean
+  /** Release the memory held by this snapshot. */
+  dispose(): void
+  [Symbol.dispose](): void
 }
 
 export type ExtensionSetup<TNamespace = any> = (

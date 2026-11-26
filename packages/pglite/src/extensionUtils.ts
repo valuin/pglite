@@ -53,7 +53,8 @@ export async function loadExtensionBundle(
 export async function loadExtensions(
   mod: PostgresMod,
   log: (...args: any[]) => void,
-): Promise<void[]> {
+): Promise<Set<string>> {
+  const preloadedSoPaths = new Set<string>()
   const promises = new Array<Promise<void>>()
   for (const ext in mod.pg_extensions) {
     let blob
@@ -65,12 +66,13 @@ export async function loadExtensions(
     }
     if (blob) {
       const bytes = new Uint8Array(await blob.arrayBuffer())
-      promises.push(...loadExtension(mod, ext, bytes, log))
+      promises.push(...loadExtension(mod, ext, bytes, log, preloadedSoPaths))
     } else {
       console.error('Could not get binary data for extension:', ext)
     }
   }
-  return Promise.all(promises)
+  await Promise.all(promises)
+  return preloadedSoPaths
 }
 
 function loadExtension(
@@ -78,6 +80,7 @@ function loadExtension(
   _ext: string,
   bytes: Uint8Array,
   log: (...args: any[]) => void,
+  preloadedSoPaths: Set<string>,
 ): Promise<void>[] {
   const soPreloadPromises: Promise<void>[] = []
   // sort is a hack to make PostGIS work. we need to preload postgis-3.so BEFORE postgis_topology-3.so
@@ -101,6 +104,7 @@ function loadExtension(
         const soPreload = new Promise<void>((resolve, _reject) => {
           const extOk = (...args: any[]) => {
             log('pgfs:ext OK', filePath, args)
+            preloadedSoPaths.add(filePath)
             resolve()
           }
           const extFail = (...args: any[]) => {
