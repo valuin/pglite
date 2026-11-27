@@ -176,4 +176,33 @@ describe('notify API', () => {
     expect(caseSensitive1).toHaveBeenCalledOnce()
     expect(otherCharsWithQuotes).toHaveBeenCalledOnce()
   })
+
+  it('reconciles LISTEN callbacks across snapshot restore and concurrent listen()', async () => {
+    const beforePayloads: string[] = []
+    await pg.listen('before_chan', (p) => beforePayloads.push(p))
+    const snap = await pg.snapshot()
+
+    const afterPayloads: string[] = []
+    await pg.listen('after_chan', (p) => afterPayloads.push(p))
+
+    await pg.restore(snap)
+    await pg.exec(`NOTIFY before_chan, 'ok'; NOTIFY after_chan, 'dropped';`)
+    expect(beforePayloads).toEqual(['ok'])
+    expect(afterPayloads).toEqual([])
+
+    // Interleave restore() and listen() behind a queued query: JS callbacks and
+    // pg_listening_channels() must always agree once both settle.
+    const racePayloads: string[] = []
+    const blocker = pg.exec('SELECT 1;')
+    const pRestore = pg.restore(snap)
+    const pListen = pg.listen('race_chan', (p) => racePayloads.push(p))
+    await Promise.all([blocker, pRestore, pListen])
+
+    const channels = (
+      await pg.query<{ c: string }>('SELECT pg_listening_channels() AS c')
+    ).rows.map((r) => r.c)
+    await pg.exec(`NOTIFY race_chan, 'ping';`)
+    expect(racePayloads).toEqual(channels.includes('race_chan') ? ['ping'] : [])
+    snap.dispose()
+  })
 })

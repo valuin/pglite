@@ -1641,4 +1641,66 @@ await testEsmCjsAndDTC(async (importType) => {
 
     await db.close()
   })
+
+  it('restores active live handles and trigger cache across snapshot restore', async () => {
+    const db = await PGlite.create({ extensions: { live } })
+    try {
+      await db.exec(`
+        CREATE TABLE todos (id SERIAL PRIMARY KEY, title TEXT NOT NULL);
+        INSERT INTO todos (title) VALUES ('first');
+      `)
+
+      let resolvePreUpdate!: (count: number) => void
+      let preUpdatePromise = new Promise<number>((r) => (resolvePreUpdate = r))
+      const preHandle = await db.live.query(
+        'SELECT * FROM todos ORDER BY id',
+        [],
+        (res) => resolvePreUpdate(res.rows.length),
+      )
+      expect(await preUpdatePromise).toBe(1)
+
+      const snap = await db.snapshot()
+
+      // Unsubscribe the pre-snapshot handle and create a post-snapshot handle
+      await preHandle.unsubscribe()
+      const postHandle = await db.live.query(
+        'SELECT * FROM todos ORDER BY id',
+        [],
+        () => {},
+      )
+
+      await db.restore(snap)
+
+      // Post-snapshot handle was invalidated; pre-snapshot handle is live again
+      expect(() => postHandle.subscribe(() => {})).toThrow()
+      const extraCalls: number[] = []
+      preHandle.subscribe((res) => extraCalls.push(res.rows.length))
+      preUpdatePromise = new Promise<number>((r) => (resolvePreUpdate = r))
+      await db.exec(`INSERT INTO todos (title) VALUES ('second');`)
+      expect(await preUpdatePromise).toBe(2)
+      expect(extraCalls).toEqual([2])
+
+      // Fresh live query on a table whose trigger was created post-snapshot re-installs trigger
+      await db.restore(snap)
+      await db.exec(`CREATE TABLE extra (id INT);`)
+      const snap2 = await db.snapshot()
+      await db.live.query('SELECT * FROM extra', [], () => {})
+      await db.restore(snap2)
+      let resolveFresh!: (count: number) => void
+      let freshPromise = new Promise<number>((r) => (resolveFresh = r))
+      const fresh = await db.live.query('SELECT * FROM extra', [], (res) =>
+        resolveFresh(res.rows.length),
+      )
+      expect(await freshPromise).toBe(0)
+      freshPromise = new Promise<number>((r) => (resolveFresh = r))
+      await db.exec(`INSERT INTO extra VALUES (1);`)
+      expect(await freshPromise).toBe(1)
+
+      await fresh.unsubscribe()
+      snap.dispose()
+      snap2.dispose()
+    } finally {
+      await db.close()
+    }
+  })
 })

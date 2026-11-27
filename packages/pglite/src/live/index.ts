@@ -31,6 +31,10 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
   // The notify triggers are only ever added and never removed
   // Keep track of which triggers have been added to avoid adding them multiple times
   const tableNotifyTriggersAdded = new Set<string>()
+  const activeHandles = new Set<{
+    snapshot: () => () => void
+    invalidate: () => void
+  }>()
 
   const namespaceObj: LiveNamespace = {
     async query<T>(
@@ -235,6 +239,28 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
         callbacks.push(callback)
       }
 
+      const handleTracker = {
+        snapshot: () => {
+          const savedDead = dead
+          const savedCallbacks = [...callbacks]
+          const savedOffset = offset
+          const savedLimit = limit
+          const savedTotalCount = totalCount
+          return () => {
+            dead = savedDead
+            callbacks = [...savedCallbacks]
+            offset = savedOffset
+            limit = savedLimit
+            totalCount = savedTotalCount
+          }
+        },
+        invalidate: () => {
+          dead = true
+          callbacks = []
+        },
+      }
+      activeHandles.add(handleTracker)
+
       // Function to unsubscribe from the query
       // If no function is provided, unsubscribe all callbacks
       // If there are no callbacks, unsubscribe from the notify triggers
@@ -246,6 +272,7 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
         }
         if (callbacks.length === 0 && !dead) {
           dead = true
+          activeHandles.delete(handleTracker)
           await pg.transaction(async (tx) => {
             await Promise.all(unsubList.map((unsub) => unsub(tx)))
             await tx.exec(`
@@ -499,6 +526,24 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
         callbacks.push(callback)
       }
 
+      const handleTracker = {
+        snapshot: () => {
+          const savedDead = dead
+          const savedCallbacks = [...callbacks]
+          const savedStateSwitch = stateSwitch
+          return () => {
+            dead = savedDead
+            callbacks = [...savedCallbacks]
+            stateSwitch = savedStateSwitch
+          }
+        },
+        invalidate: () => {
+          dead = true
+          callbacks = []
+        },
+      }
+      activeHandles.add(handleTracker)
+
       // Function to unsubscribe from the query
       const unsubscribe = async (
         callback?: (changes: Array<Change<T>>) => void,
@@ -510,6 +555,7 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
         }
         if (callbacks.length === 0 && !dead) {
           dead = true
+          activeHandles.delete(handleTracker)
           await pg.transaction(async (tx) => {
             await Promise.all(unsubList.map((unsub) => unsub(tx)))
             await tx.exec(`
@@ -658,6 +704,30 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
         fields,
       })
 
+      const handleTracker = {
+        snapshot: () => {
+          const savedCallbacks = [...callbacks]
+          const savedRowsMap = new Map(rowsMap)
+          const savedAfterMap = new Map(afterMap)
+          const savedLastRows = [...lastRows]
+          return () => {
+            callbacks = [...savedCallbacks]
+            rowsMap.clear()
+            for (const [k, v] of savedRowsMap) rowsMap.set(k, v)
+            afterMap.clear()
+            for (const [k, v] of savedAfterMap) afterMap.set(k, v)
+            lastRows = [...savedLastRows]
+          }
+        },
+        invalidate: () => {
+          callbacks = []
+          rowsMap.clear()
+          afterMap.clear()
+          lastRows = []
+        },
+      }
+      activeHandles.add(handleTracker)
+
       const subscribe = (callback: (results: Results<T>) => void) => {
         callbacks.push(callback)
       }
@@ -669,6 +739,7 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
           callbacks = []
         }
         if (callbacks.length === 0) {
+          activeHandles.delete(handleTracker)
           await unsubscribeChanges()
         }
       }
@@ -699,14 +770,25 @@ const setup = async (pg: PGliteInterface, _emscriptenOpts: any) => {
 
   return {
     namespaceObj,
-    snapshot: () => new Set(tableNotifyTriggersAdded),
-    restore: (state: unknown) => {
-      tableNotifyTriggersAdded.clear()
-      if (state instanceof Set) {
-        for (const key of state) {
-          if (typeof key === 'string') {
-            tableNotifyTriggersAdded.add(key)
+    snapshot: () => {
+      const savedTriggers = new Set(tableNotifyTriggersAdded)
+      const captured = new Map(
+        Array.from(activeHandles, (h) => [h, h.snapshot()]),
+      )
+      return () => {
+        tableNotifyTriggersAdded.clear()
+        for (const key of savedTriggers) {
+          tableNotifyTriggersAdded.add(key)
+        }
+        for (const h of [...activeHandles]) {
+          if (!captured.has(h)) {
+            h.invalidate()
+            activeHandles.delete(h)
           }
+        }
+        for (const [h, restoreHandle] of captured) {
+          restoreHandle()
+          activeHandles.add(h)
         }
       }
     },

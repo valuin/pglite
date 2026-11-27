@@ -5,9 +5,8 @@ import {
   loadExtensionBundle,
   loadExtensions,
 } from './extensionUtils.js'
-import { SnapshotError } from './errors.js'
 import { type Filesystem, loadFs, parseDataDir } from './fs/index.js'
-import { MemoryFS } from './fs/memoryfs.js'
+import { MemoryFS, type MemoryFsSnapshot } from './fs/memoryfs.js'
 import { DumpTarCompressionOptions, loadTar } from './fs/tarUtils.js'
 import type {
   DebugLevel,
@@ -22,7 +21,7 @@ import type {
   Transaction,
 } from './interface.js'
 import PostgresModFactory, { type PostgresMod } from './postgresMod.js'
-import { MemfsSnapshotEngine } from './snapshot.js'
+import type { Parser, Serializer } from './types.js'
 
 // Importing the source as the built version is not ESM compatible
 import { Parser as ProtocolParser, serialize } from '@electric-sql/pg-protocol'
@@ -108,12 +107,23 @@ export class PGlite
 
   #extensions: Extensions
   #extensionsClose: Array<() => Promise<void>> = []
-  #extensionsSnapshot: Array<{
-    snapshot: () => unknown
-    restore: (state: unknown) => void
-  }> = []
-  #snapshotEngine?: MemfsSnapshotEngine
+  #extensionsSnapshot: Array<() => () => void | Promise<void>> = []
   #preloadedExtensionLibs = new Set<string>()
+  #loadedDylibs = new Set<string>()
+  #snapshotWarmedUp = false
+  #snapshots = new WeakMap<
+    PGliteSnapshot,
+    {
+      heap: Uint8Array
+      fs: MemoryFsSnapshot
+      loadedDylibs: Set<string>
+      notifyListeners: Map<string, Set<(payload: string) => void>>
+      globalNotifyListeners: Set<(channel: string, payload: string) => void>
+      parsers: Record<number | string, Parser>
+      serializers: Record<number | string, Serializer>
+      extensionRestorers: Array<() => void | Promise<void>>
+    }
+  >()
 
   #protocolParser = new ProtocolParser()
 
@@ -381,6 +391,22 @@ export class PGlite
         this.#printErr(text)
       },
       instantiateWasm: (imports, successCallback) => {
+        const env = imports.env as Record<string, unknown> | undefined
+        const origDlopen = env?._dlopen_js
+        if (typeof origDlopen === 'function') {
+          env!._dlopen_js = (handle: number) => {
+            const res = (origDlopen as (h: number) => number)(handle)
+            if (res && this.mod) {
+              const libPath = this.mod
+                .UTF8ToString(handle + 36)
+                .replace(/\/+/g, '/')
+              if (!this.#preloadedExtensionLibs.has(libPath)) {
+                this.#loadedDylibs.add(libPath)
+              }
+            }
+            return res
+          }
+        }
         pglUtils
           .instantiateWasm(
             imports,
@@ -544,11 +570,8 @@ export class PGlite
         if (extRet.close) {
           this.#extensionsClose.push(extRet.close)
         }
-        if (extRet.snapshot && extRet.restore) {
-          this.#extensionsSnapshot.push({
-            snapshot: extRet.snapshot,
-            restore: extRet.restore,
-          })
+        if (extRet.snapshot) {
+          this.#extensionsSnapshot.push(extRet.snapshot)
         }
         extSharedPreloadLibraries.push(...(extRet.sharedPreloadLibraries ?? []))
       }
@@ -904,7 +927,7 @@ export class PGlite
       }
     } finally {
       // clear mod to release memory
-      this.#snapshotEngine = undefined
+      this.#snapshots = new WeakMap()
       this.mod = undefined
     }
   }
@@ -1263,19 +1286,32 @@ export class PGlite
     tx?: Transaction,
   ) {
     const pgChannel = pglUtils.toPostgresName(channel)
-    const pg = tx ?? this
-    if (!this.#notifyListeners.has(pgChannel)) {
-      this.#notifyListeners.set(pgChannel, new Set())
-    }
-    this.#notifyListeners.get(pgChannel)!.add(callback)
-    try {
-      await pg.exec(`LISTEN ${channel}`)
-    } catch (e) {
-      this.#notifyListeners.get(pgChannel)!.delete(callback)
-      if (this.#notifyListeners.get(pgChannel)?.size === 0) {
-        this.#notifyListeners.delete(pgChannel)
+    const run = async (execSql: (sql: string) => Promise<unknown>) => {
+      if (!this.#notifyListeners.has(pgChannel)) {
+        this.#notifyListeners.set(pgChannel, new Set())
       }
-      throw e
+      this.#notifyListeners.get(pgChannel)!.add(callback)
+      try {
+        await execSql(`LISTEN ${channel}`)
+      } catch (e) {
+        this.#notifyListeners.get(pgChannel)!.delete(callback)
+        if (this.#notifyListeners.get(pgChannel)?.size === 0) {
+          this.#notifyListeners.delete(pgChannel)
+        }
+        throw e
+      }
+    }
+    if (tx) {
+      await run((sql) => tx.exec(sql))
+    } else {
+      await this._checkReady()
+      await this.#transactionMutex.runExclusive(() =>
+        run((sql) =>
+          this.#queryMutex.runExclusive(() =>
+            this.execProtocolStream(serialize.query(sql)),
+          ),
+        ),
+      )
     }
     return async (tx?: Transaction) => {
       await this.unlisten(pgChannel, callback, tx)
@@ -1301,22 +1337,36 @@ export class PGlite
     tx?: Transaction,
   ) {
     const pgChannel = pglUtils.toPostgresName(channel)
-    const pg = tx ?? this
-    const cleanUp = async () => {
-      await pg.exec(`UNLISTEN ${channel}`)
-      // While that query was running, another query might have subscribed
-      // so we need to check again
-      if (this.#notifyListeners.get(pgChannel)?.size === 0) {
-        this.#notifyListeners.delete(pgChannel)
+    const run = async (execSql: (sql: string) => Promise<unknown>) => {
+      const cleanUp = async () => {
+        await execSql(`UNLISTEN ${channel}`)
+        // While that query was running, another query might have subscribed
+        // so we need to check again
+        if (this.#notifyListeners.get(pgChannel)?.size === 0) {
+          this.#notifyListeners.delete(pgChannel)
+        }
       }
-    }
-    if (callback) {
-      this.#notifyListeners.get(pgChannel)?.delete(callback)
-      if (this.#notifyListeners.get(pgChannel)?.size === 0) {
+      if (callback) {
+        this.#notifyListeners.get(pgChannel)?.delete(callback)
+        if (this.#notifyListeners.get(pgChannel)?.size === 0) {
+          await cleanUp()
+        }
+      } else {
+        this.#notifyListeners.delete(pgChannel)
         await cleanUp()
       }
+    }
+    if (tx) {
+      await run((sql) => tx.exec(sql))
     } else {
-      await cleanUp()
+      await this._checkReady()
+      await this.#transactionMutex.runExclusive(() =>
+        run((sql) =>
+          this.#queryMutex.runExclusive(() =>
+            this.execProtocolStream(serialize.query(sql)),
+          ),
+        ),
+      )
     }
   }
 
@@ -1384,58 +1434,44 @@ export class PGlite
 
   /**
    * Capture an in-memory snapshot of the database (WebAssembly linear memory,
-   * PGDATA in Emscripten MEMFS, open file descriptors, and JS listener and
-   * extension state).
-   *
-   * Only supported on in-memory (`MemoryFS` / `memory://`) instances.
-   * Use {@link restore} to reset this instance back to the captured state in
-   * place without allocating a new WebAssembly instance or untarring PGDATA.
-   *
-   * @throws {SnapshotError} If the instance does not use `MemoryFS` or has an
-   * active SQL transaction.
+   * MemoryFS state, open file descriptors, and JS listener/extension state).
+   * Only supported on `MemoryFS` (`memory://`) instances.
    */
   async snapshot(): Promise<PGliteSnapshot> {
     await this._checkReady()
+    if (this.isInTransaction()) {
+      throw new Error(
+        'Cannot capture a snapshot while a transaction is active. Commit or roll back the transaction first.',
+      )
+    }
     return this.#transactionMutex.runExclusive(() =>
       this.#queryMutex.runExclusive(async () => {
         await this._checkReady()
         if (!(this.fs instanceof MemoryFS)) {
-          throw new SnapshotError(
-            'UNSUPPORTED_FS',
+          throw new Error(
             'In-memory snapshots are only supported on MemoryFS (memory://) instances. Use dumpDataDir() / loadDataDir for persistent filesystems.',
           )
         }
         if (this.isInTransaction()) {
-          throw new SnapshotError(
-            'ACTIVE_TRANSACTION',
+          throw new Error(
             'Cannot capture a snapshot while a transaction is active. Commit or roll back the transaction first.',
           )
         }
-        if (!this.#snapshotEngine) {
-          this.#snapshotEngine = new MemfsSnapshotEngine(
-            this,
-            this.mod!,
-            PGDATA,
-            this.#preloadedExtensionLibs,
-            `${PG_ROOT}/lib`,
-          )
-          this.#snapshotEngine.installDylibSpy()
+        if (!this.#snapshotWarmedUp) {
+          this.#snapshotWarmedUp = true
           // Eagerly load Postgres's lazy built-in shared libraries (plpgsql,
           // dict_snowball) once before the first snapshot so their Emscripten
-          // LDSO static data segments live permanently inside the snapshotted
-          // WASM linear memory. Both statements are read-only and work for
-          // non-superuser roles without mutating tables, catalogs, or sequences.
+          // LDSO static data segments live permanently inside snapshotted WASM
+          // linear memory. Schema-qualified so caller search_path cannot intercept.
           await this.execProtocolStream(
             serialize.query(
-              `DO $$ BEGIN END $$; SELECT to_tsvector('english', 'a');`,
+              `DO LANGUAGE plpgsql $$ BEGIN END $$; SELECT pg_catalog.to_tsvector('pg_catalog.english'::pg_catalog.regconfig, 'a');`,
             ),
             { syncToFs: false, throwOnError: false },
           )
-          await this.execProtocolStream(serialize.sync(), {
-            syncToFs: false,
-            throwOnError: false,
-          })
         }
+        const fs = this.fs.captureSnapshot()
+        const heap = this.mod!.HEAPU8.slice()
         const notifyListeners = new Map<
           string,
           Set<(payload: string) => void>
@@ -1443,29 +1479,33 @@ export class PGlite
         for (const [channel, cbs] of this.#notifyListeners) {
           notifyListeners.set(channel, new Set(cbs))
         }
-        return this.#snapshotEngine.capture({
+        const snapshots = this.#snapshots
+        const handle: PGliteSnapshot = {
+          dispose() {
+            snapshots.delete(handle)
+          },
+          [Symbol.dispose]() {
+            this.dispose()
+          },
+        }
+        snapshots.set(handle, {
+          heap,
+          fs,
+          loadedDylibs: new Set(this.#loadedDylibs),
           notifyListeners,
           globalNotifyListeners: new Set(this.#globalNotifyListeners),
           parsers: { ...this.parsers },
           serializers: { ...this.serializers },
-          extensionStates: this.#extensionsSnapshot.map((ext) =>
-            ext.snapshot(),
-          ),
+          extensionRestorers: this.#extensionsSnapshot.map((snap) => snap()),
         })
+        return handle
       }),
     )
   }
 
   /**
    * Restore this in-memory PGlite instance back to a previously captured
-   * {@link PGliteSnapshot}.
-   *
-   * Restores WebAssembly linear memory, modified PGDATA files in Emscripten
-   * MEMFS, open file descriptors, and JS listener/extension state in place.
-   * Only supported on `MemoryFS` (`memory://`) instances.
-   *
-   * @throws {SnapshotError} If the instance does not use `MemoryFS`, the
-   * snapshot belongs to another instance, or the snapshot has been disposed.
+   * {@link PGliteSnapshot}. Only supported on `MemoryFS` (`memory://`) instances.
    */
   async restore(snapshot: PGliteSnapshot): Promise<void> {
     await this._checkReady()
@@ -1473,48 +1513,61 @@ export class PGlite
       this.#queryMutex.runExclusive(async () => {
         await this._checkReady()
         if (!(this.fs instanceof MemoryFS)) {
-          throw new SnapshotError(
-            'UNSUPPORTED_FS',
+          throw new Error(
             'In-memory snapshots are only supported on MemoryFS (memory://) instances. Use dumpDataDir() / loadDataDir for persistent filesystems.',
           )
         }
-        if (!this.#snapshotEngine) {
-          throw new SnapshotError(
-            'INSTANCE_MISMATCH',
-            'Snapshot does not belong to this PGlite instance.',
+        const saved = this.#snapshots.get(snapshot)
+        if (!saved) {
+          throw new Error(
+            'Snapshot does not belong to this PGlite instance or has been disposed.',
+          )
+        }
+        for (const dylib of this.#loadedDylibs) {
+          if (!saved.loadedDylibs.has(dylib)) {
+            throw new Error(
+              `Cannot restore snapshot because shared library "${dylib}" was dynamically loaded after the snapshot was captured. Load or exercise the library before calling snapshot() (or register it in options.extensions).`,
+            )
+          }
+        }
+        const currentHeap = this.mod!.HEAPU8
+        if (currentHeap.byteLength < saved.heap.byteLength) {
+          throw new Error(
+            `WASM linear memory (${currentHeap.byteLength} bytes) is smaller than snapshot (${saved.heap.byteLength} bytes).`,
           )
         }
 
-        const jsState = this.#snapshotEngine.restore(snapshot)
+        // 1. Restore WebAssembly linear memory and zero any pages grown post-snapshot.
+        currentHeap.set(saved.heap)
+        if (currentHeap.byteLength > saved.heap.byteLength) {
+          currentHeap.fill(0, saved.heap.byteLength)
+        }
 
-        // Reset transient JS protocol and query buffers.
+        // 2. Restore MemoryFS node graph and open file descriptors.
+        this.fs.restoreSnapshot(saved.fs)
+
+        // 3. Reset transient JS protocol state and restore listener/parser/extension state.
         this.#protocolParser = new ProtocolParser()
         this.#currentQuery = new CurrentQuery()
         this.#onData = undefined
-        this.#outputData = []
-        this.#readOffset = 0
-        this.#writeOffset = 0
         this.#queryReadBuffer = undefined
         this.#queryWriteChunks = undefined
         this.externalCommandStreamFd = null
 
-        // Restore LISTEN / NOTIFY callback registrations so JS matches Postgres.
         this.#notifyListeners.clear()
-        for (const [channel, cbs] of jsState.notifyListeners) {
+        for (const [channel, cbs] of saved.notifyListeners) {
           this.#notifyListeners.set(channel, new Set(cbs))
         }
         this.#globalNotifyListeners.clear()
-        for (const cb of jsState.globalNotifyListeners) {
+        for (const cb of saved.globalNotifyListeners) {
           this.#globalNotifyListeners.add(cb)
         }
 
-        // Restore custom/refreshed type parsers and serializers.
-        this.parsers = { ...jsState.parsers }
-        this.serializers = { ...jsState.serializers }
+        this.parsers = { ...saved.parsers }
+        this.serializers = { ...saved.serializers }
 
-        // Restore JS-side extension state (e.g. live query trigger cache).
-        for (let i = 0; i < this.#extensionsSnapshot.length; i++) {
-          this.#extensionsSnapshot[i].restore(jsState.extensionStates[i])
+        for (const restoreExt of saved.extensionRestorers) {
+          await restoreExt()
         }
       }),
     )

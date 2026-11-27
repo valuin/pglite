@@ -104,7 +104,7 @@ function loadExtension(
         const soPreload = new Promise<void>((resolve, _reject) => {
           const extOk = (...args: any[]) => {
             log('pgfs:ext OK', filePath, args)
-            preloadedSoPaths.add(filePath)
+            preloadedSoPaths.add(filePath.replace(/\/+/g, '/'))
             resolve()
           }
           const extFail = (...args: any[]) => {
